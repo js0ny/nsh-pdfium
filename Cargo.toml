@@ -1,0 +1,20 @@
+[package]
+name = "nsh-pdf"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+base64 = "0.23"
+nsh-core = "0.10.0"
+# Work around upstream nsh-testing 0.10.0 failing to compile against nsh-dev 0.10.1.
+nsh-dev = "=0.10.0"
+# The pdfium_* feature must not exceed the PDFium build in nixpkgs (8110): newer bindings
+# require symbols it lacks and fail to load.
+pdfium-render = { version = "0.9.8", default-features = false, features = ["pdfium_7881", "thread_safe"] }
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"

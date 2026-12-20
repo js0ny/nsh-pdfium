@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "nsh-pdf",
+      "version": "0.1.0",
+      "path": "..",
+      "module": "nsh-pdf"
+    }
+  ]
+}

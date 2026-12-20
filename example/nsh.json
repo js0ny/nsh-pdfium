@@ -1,0 +1,12 @@
+{
+  "name": "nsh-pdf-example",
+  "id": "dev.nsh.pdf.example",
+  "version": "0.1.0",
+  "build": 1,
+  "appearance": "dark",
+  "dependencies": {
+    "nsh-pdf": {
+      "path": ".."
+    }
+  }
+}
