@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use nsh_pdfium::{
-    DocumentInfo, EngineError, LinkTarget, PageLayout, Rect, close, crop_region, open, page_layout,
-    png_data_uri, render_page, search,
+    DocumentInfo, EngineError, LatestSearch, LinkTarget, PageLayout, Rect, close, crop_region,
+    open, page_layout, png_data_uri, render_page, search,
 };
 
 const SAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/example/sample.pdf");
@@ -193,6 +193,17 @@ fn searches_across_lines_pages_and_scripts() {
     assert!(limited.truncated);
     assert!(find("absent phrase", 10).matches.is_empty());
     assert!(find("  ", 10).matches.is_empty());
+    close(&info.doc_id).unwrap();
+}
+
+#[test]
+fn a_newer_search_ends_the_one_before() {
+    let info = open(SAMPLE).unwrap();
+    let first = LatestSearch::begin(&info.doc_id).unwrap();
+    assert_eq!(first.run("bounding box", 10).unwrap().matches.len(), 2);
+    let second = LatestSearch::begin(&info.doc_id).unwrap();
+    assert_eq!(first.run("bounding box", 10), Err(EngineError::Superseded));
+    assert_eq!(second.run("bounding box", 10).unwrap().matches.len(), 2);
     close(&info.doc_id).unwrap();
 }
 

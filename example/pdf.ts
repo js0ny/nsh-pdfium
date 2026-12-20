@@ -41,10 +41,12 @@ export const openPdf = (path: string) => unwrap<DocumentInfo>(PdfDocument.openJs
 export const closePdf = (docId: string) => unwrap<object>(PdfDocument.closeJson(docId));
 export const pageLayout = (docId: string, page: number) =>
   unwrap<PageLayout>(PdfDocument.pageLayoutJson(docId, page));
-export const searchPdf = (docId: string, query: string) =>
-  unwrap<SearchResults>(PdfDocument.searchJson(docId, query));
-export const cropRegion = (docId: string, page: number, r: Rect, scale: number) =>
-  unwrap<CroppedRegion>(PdfDocument.cropRegionJson(docId, page, r.x, r.y, r.width, r.height, scale));
+export const searchPdf = async (docId: string, query: string) =>
+  unwrap<SearchResults>(await PdfDocument.searchJson(docId, query));
+export const cropRegion = async (docId: string, page: number, r: Rect, scale: number) =>
+  unwrap<CroppedRegion>(
+    await PdfDocument.cropRegionJson(docId, page, r.x, r.y, r.width, r.height, scale),
+  );
 
 /** The span under `p`, or the closest one, favouring spans on the same line. */
 export function nearestSpan(spans: TextSpan[], p: Point): number {

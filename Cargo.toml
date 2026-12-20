@@ -11,6 +11,7 @@ base64 = "0.23"
 nsh-core = "0.10.0"
 # Work around upstream nsh-testing 0.10.0 failing to compile against nsh-dev 0.10.1.
 nsh-dev = "=0.10.0"
+parking_lot = "0.12"
 # The pdfium_* feature must not exceed the PDFium build in nixpkgs (8110): newer bindings
 # require symbols it lacks and fail to load.
 pdfium-render = { version = "0.9.8", default-features = false, features = ["pdfium_7881", "thread_safe"] }

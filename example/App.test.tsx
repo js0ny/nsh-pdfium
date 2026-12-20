@@ -52,8 +52,8 @@ async function setZoom(app: App, percent: string) {
 }
 
 const openSample = (options = {}) => open("./App.tsx", { ...OPEN_OPTS, ...options });
-const showsPage = (app: App, page: number) =>
-  app.waitUntil(() => app.texts().includes(`Page ${page} of 3`));
+const shows = (app: App, text: string) => app.waitUntil(() => app.texts().includes(text));
+const showsPage = (app: App, page: number) => shows(app, `Page ${page} of 3`);
 
 describe("continuous scrolling", () => {
   test("stacks exactly scaled pages and tracks the current one", async () => {
@@ -123,7 +123,7 @@ describe("continuous scrolling", () => {
     const app = await openSample({ width: 1100 });
     await setZoom(app, "263");
     await app.type("id:search-input", "labels inside");
-    expect(app.texts()).toContain("1 of 1");
+    await shows(app, "1 of 1");
     const visible = () => {
       if (app.count("id:search-highlight") !== 1) return false;
       const viewport = box(app, "id:viewport");
@@ -136,11 +136,11 @@ describe("continuous scrolling", () => {
       );
     };
     await app.waitUntil(visible);
-    expect(app.texts()).toContain("Page 2 of 3");
+    await showsPage(app, 2);
 
     await app.clear("id:search-input");
     await app.type("id:search-input", "bounding box");
-    expect(app.texts()).toContain("1 of 2");
+    await shows(app, "1 of 2");
     await app.press("id:match-1");
     expect(app.texts()).toContain("2 of 2");
     await showsPage(app, 3);
@@ -148,7 +148,7 @@ describe("continuous scrolling", () => {
 
     await app.clear("id:search-input");
     await app.type("id:search-input", "absent phrase");
-    expect(app.texts()).toContain("No matches");
+    await shows(app, "No matches");
     expect(app.count("id:search-highlight")).toBe(0);
   });
 });
@@ -271,7 +271,7 @@ describe("page coordinates", () => {
     await app.press("id:mode-crop");
     const area = { x: 60, y: 248, width: 302, height: 56 };
     await dragOnPage(app, 2, area, { x: area.x + area.width, y: area.y + area.height });
-    expect(app.texts()).toContain("906 × 168 px");
+    await shows(app, "906 × 168 px");
     expect(app.texts().some((text) => /^Parse\s+Extract$/.test(text))).toBe(true);
     expect(app.texts().some((text) => text.endsWith("sample.pdf#page=2"))).toBe(true);
     const outline = box(app, "id:crop-outline");

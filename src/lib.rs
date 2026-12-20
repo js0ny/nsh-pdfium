@@ -12,8 +12,8 @@ use serde::Serialize;
 use tokio::sync::Semaphore;
 
 pub use crate::engine::{
-    EngineError, close, crop_region, open, page_layout, page_size, png_data_uri, raster_scale,
-    render_page, search, whole_pixel_scale,
+    EngineError, LatestSearch, close, crop_region, open, page_layout, page_size, png_data_uri,
+    raster_scale, render_page, search, whole_pixel_scale,
 };
 pub use crate::types::*;
 
@@ -63,9 +63,18 @@ fn respond<T: Serialize>(result: Result<T, EngineError>) -> String {
     })
 }
 
+/// [`respond`]s from a background thread, so that the UI does not wait for PDFium.
+async fn respond_later<T: Serialize + 'static>(
+    run: impl FnOnce() -> Result<T, EngineError> + Send + 'static,
+) -> Result<String, String> {
+    blocking(move || respond(run()))
+        .await
+        .map_err(|err| err.to_string())
+}
+
 /// Structured PDF access for TSX. Coordinates are logical page points from the top-left corner,
 /// page indices are zero-based, and every method returns JSON: `{ ok: true, ... }` or
-/// `{ ok: false, error }`.
+/// `{ ok: false, error }`. Searching and cropping answer with a promise of it.
 #[module]
 pub struct PdfDocument;
 
@@ -88,13 +97,17 @@ impl PdfDocument {
     }
 
     /// Case-insensitive full-document search (200 matches by default):
-    /// `{ ok, matches: [{ page_index, text, excerpt, rects }], truncated }`.
-    pub fn search_json(doc_id: String, query: String, max_matches: Option<u32>) -> String {
-        respond(search(
-            &doc_id,
-            &query,
-            max_matches.unwrap_or(engine::DEFAULT_MAX_MATCHES),
-        ))
+    /// `{ ok, matches: [{ page_index, text, excerpt, rects }], truncated }`. A newer search of the
+    /// same document ends this one with an error.
+    pub async fn search_json(
+        doc_id: String,
+        query: String,
+        max_matches: Option<u32>,
+    ) -> Result<String, String> {
+        // Begun before leaving this thread, where calls still come in order.
+        let search = LatestSearch::begin(&doc_id);
+        let max_matches = max_matches.unwrap_or(engine::DEFAULT_MAX_MATCHES);
+        respond_later(move || search?.run(&query, max_matches)).await
     }
 
     /// Renders a page at about `scale` device pixels per point (multiply zoom by `pixelRatio()`);
@@ -118,7 +131,7 @@ impl PdfDocument {
 
     /// Crops a region to PNG with the text inside it:
     /// `{ ok, data_uri, width_px, height_px, scale, rect, extracted_text, citation }`.
-    pub fn crop_region_json(
+    pub async fn crop_region_json(
         doc_id: String,
         page_index: u32,
         x: f32,
@@ -126,14 +139,14 @@ impl PdfDocument {
         w: f32,
         h: f32,
         scale: f32,
-    ) -> String {
+    ) -> Result<String, String> {
         let area = Rect {
             x,
             y,
             width: w,
             height: h,
         };
-        respond(crop_region(&doc_id, page_index, area, scale))
+        respond_later(move || crop_region(&doc_id, page_index, area, scale)).await
     }
 }
 

@@ -2,10 +2,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::iter;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use parking_lot::{Mutex, RwLock};
 use pdfium_render::prelude::{
     PdfAction, PdfBitmap, PdfBitmapFormat, PdfBookmark, PdfDestination, PdfDocument,
     PdfDocumentMetadataTagType, PdfPage, PdfPoints, PdfRect, PdfRenderConfig, Pdfium, PdfiumError,
@@ -24,7 +26,6 @@ pub const DEFAULT_MAX_MATCHES: u32 = 200;
 pub const LIBRARY_PATH_VAR: &str = "PDFIUM_DYNAMIC_LIB_PATH";
 
 const RENDER_CACHE_BYTES: usize = 96 * 1024 * 1024;
-const TEXT_CACHE_PAGES: usize = 512;
 const MAX_BITMAP_PIXELS: f32 = 40_000_000.0;
 const MAX_OUTLINE_DEPTH: usize = 64;
 
@@ -35,10 +36,18 @@ const TRANSFORM_BASELINE_PT: f32 = 1000.0;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineError {
     LibraryUnavailable(String),
-    Open { path: String, reason: String },
+    Open {
+        path: String,
+        reason: String,
+    },
     UnknownDocument(String),
-    PageOutOfRange { page_index: u32, page_count: u32 },
+    PageOutOfRange {
+        page_index: u32,
+        page_count: u32,
+    },
     InvalidArgument(&'static str),
+    /// A newer search of the same document took over.
+    Superseded,
     Pdfium(String),
 }
 
@@ -59,6 +68,7 @@ impl fmt::Display for EngineError {
                 "page index {page_index} is out of range for {page_count} page(s)"
             ),
             Self::InvalidArgument(reason) => f.write_str(reason),
+            Self::Superseded => f.write_str("superseded by a newer search"),
             Self::Pdfium(reason) => write!(f, "PDFium error: {reason}"),
         }
     }
@@ -74,14 +84,19 @@ impl From<PdfiumError> for EngineError {
 
 type Result<T> = std::result::Result<T, EngineError>;
 
-struct OpenDocument {
-    pdf: PdfDocument<'static>,
+/// What is known of an open document without PDFium. Kept outside the engine so that laying out and
+/// searching pages already read never waits for a render to finish.
+struct DocumentIndex {
+    doc_id: String,
     uri: String,
-    text: LruCache<u32, Arc<PageText>>,
+    pages: Vec<PageSize>,
+    /// Never evicted: a search reads every page in order, so a bound below the page count would
+    /// evict each page just before it is wanted again.
+    text: Vec<OnceLock<PageText>>,
+    latest_search: AtomicU64,
 }
 
-/// Kept outside the engine so that laying out pages never waits for a render to finish.
-static PAGE_SIZES: LazyLock<RwLock<HashMap<String, Vec<PageSize>>>> =
+static DOCUMENTS: LazyLock<RwLock<HashMap<String, Arc<DocumentIndex>>>> =
     LazyLock::new(RwLock::default);
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -93,7 +108,7 @@ struct RenderKey {
 
 struct Engine {
     pdfium: &'static Pdfium,
-    documents: HashMap<String, OpenDocument>,
+    documents: HashMap<String, PdfDocument<'static>>,
     renders: LruCache<RenderKey, Arc<RenderedPage>>,
     next_id: u64,
 }
@@ -109,6 +124,9 @@ fn library_path() -> Option<PathBuf> {
 
 /// Runs `f` with exclusive access to the engine: PDFium is not re-entrant, and a page must not be
 /// closed by another thread halfway through an operation.
+///
+/// The lock has to be a fair one: a search takes it again for every page, and would otherwise keep
+/// renders and the UI thread out until it ends.
 fn with_engine<T>(f: impl FnOnce(&mut Engine) -> Result<T>) -> Result<T> {
     static ENGINE: OnceLock<std::result::Result<Mutex<Engine>, String>> = OnceLock::new();
 
@@ -128,7 +146,7 @@ fn with_engine<T>(f: impl FnOnce(&mut Engine) -> Result<T>) -> Result<T> {
         })
         .as_ref()
         .map_err(|reason| EngineError::LibraryUnavailable(reason.clone()))?;
-    f(&mut engine.lock().unwrap_or_else(PoisonError::into_inner))
+    f(&mut engine.lock())
 }
 
 /// Opens a PDF from a file path or `file://` URI and keeps it parsed until [`close`].
@@ -166,18 +184,15 @@ pub fn open(path: &str) -> Result<DocumentInfo> {
             pages,
             outlines: outlines(&pdf),
         };
-        PAGE_SIZES
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(doc_id.clone(), info.pages.clone());
-        engine.documents.insert(
-            doc_id,
-            OpenDocument {
-                pdf,
-                uri,
-                text: LruCache::new(TEXT_CACHE_PAGES),
-            },
-        );
+        let index = DocumentIndex {
+            doc_id: doc_id.clone(),
+            uri,
+            text: info.pages.iter().map(|_| OnceLock::new()).collect(),
+            pages: info.pages.clone(),
+            latest_search: AtomicU64::new(0),
+        };
+        DOCUMENTS.write().insert(doc_id.clone(), Arc::new(index));
+        engine.documents.insert(doc_id, pdf);
         Ok(info)
     })
 }
@@ -185,10 +200,7 @@ pub fn open(path: &str) -> Result<DocumentInfo> {
 pub fn close(doc_id: &str) -> Result<()> {
     with_engine(|engine| {
         engine.renders.retain(|key| key.doc_id != doc_id);
-        PAGE_SIZES
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(doc_id);
+        DOCUMENTS.write().remove(doc_id);
         engine
             .documents
             .remove(doc_id)
@@ -198,54 +210,71 @@ pub fn close(doc_id: &str) -> Result<()> {
 }
 
 pub fn page_layout(doc_id: &str, page_index: u32) -> Result<PageLayout> {
-    with_engine(|engine| {
-        let document = engine.document(doc_id)?;
-        let text = document.page_text(page_index)?;
-        let page = document.page(page_index)?;
-        Ok(PageLayout {
-            width_pt: page.width().value,
-            height_pt: page.height().value,
-            spans: text.spans(),
-            links: links(&page)?,
-        })
+    let document = document(doc_id)?;
+    let size = document.page_size(page_index)?;
+    let spans = document.page_text(page_index)?.spans();
+    Ok(PageLayout {
+        width_pt: size.width_pt,
+        height_pt: size.height_pt,
+        spans,
+        links: with_page(doc_id, page_index, links)?,
     })
 }
 
 /// Searches every page in order, stopping once `max_matches` is exceeded.
 pub fn search(doc_id: &str, query: &str, max_matches: u32) -> Result<SearchResults> {
-    with_engine(|engine| {
-        let document = engine.document(doc_id)?;
-        let limit = max_matches as usize;
-        let mut matches = Vec::new();
-        if !query.trim().is_empty() {
-            for page_index in 0..document.page_count() {
-                let wanted = limit + 1 - matches.len();
-                let text = document.page_text(page_index)?;
-                matches.extend(text.search(page_index, query, wanted));
-                if matches.len() > limit {
-                    break;
-                }
+    search_while(&*document(doc_id)?, query, max_matches, || true)
+}
+
+/// A search that gives up with [`EngineError::Superseded`] once another begins on its document.
+pub struct LatestSearch {
+    document: Arc<DocumentIndex>,
+    turn: u64,
+}
+
+impl LatestSearch {
+    pub fn begin(doc_id: &str) -> Result<Self> {
+        let document = document(doc_id)?;
+        let turn = document.latest_search.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(Self { document, turn })
+    }
+
+    pub fn run(&self, query: &str, max_matches: u32) -> Result<SearchResults> {
+        search_while(&self.document, query, max_matches, || {
+            self.document.latest_search.load(Ordering::Relaxed) == self.turn
+        })
+    }
+}
+
+fn search_while(
+    document: &DocumentIndex,
+    query: &str,
+    max_matches: u32,
+    wanted: impl Fn() -> bool,
+) -> Result<SearchResults> {
+    let limit = max_matches as usize;
+    let mut matches = Vec::new();
+    if !query.trim().is_empty() {
+        for page_index in 0..document.pages.len() as u32 {
+            if !wanted() {
+                return Err(EngineError::Superseded);
+            }
+            let room = limit + 1 - matches.len();
+            let text = document.page_text(page_index)?;
+            matches.extend(text.search(page_index, query, room));
+            if matches.len() > limit {
+                break;
             }
         }
-        let truncated = matches.len() > limit;
-        matches.truncate(limit);
-        Ok(SearchResults { matches, truncated })
-    })
+    }
+    let truncated = matches.len() > limit;
+    matches.truncate(limit);
+    Ok(SearchResults { matches, truncated })
 }
 
 /// Size of a page in logical points, without touching PDFium.
 pub fn page_size(doc_id: &str, page_index: u32) -> Result<PageSize> {
-    let documents = PAGE_SIZES.read().unwrap_or_else(PoisonError::into_inner);
-    let pages = documents
-        .get(doc_id)
-        .ok_or_else(|| EngineError::UnknownDocument(doc_id.to_owned()))?;
-    pages
-        .get(page_index as usize)
-        .cloned()
-        .ok_or(EngineError::PageOutOfRange {
-            page_index,
-            page_count: pages.len() as u32,
-        })
+    document(doc_id)?.page_size(page_index).cloned()
 }
 
 /// The scale nearest to `scale` at which the longer side of a page is a whole number of device
@@ -277,21 +306,19 @@ pub fn render_page(doc_id: &str, page_index: u32, scale: f32) -> Result<(Arc<Ren
         if let Some(rendered) = engine.renders.get(&key) {
             return Ok((rendered, true));
         }
-        let page = engine.document(doc_id)?.page(page_index)?;
         let area = Rect {
             x: 0.0,
             y: 0.0,
             width: size.width_pt,
             height: size.height_pt,
         };
-        let bitmap = rasterise(&page, &area, scale)?;
+        let bitmap = rasterise(&engine.page(doc_id, page_index)?, &area, scale)?;
         let rendered = Arc::new(RenderedPage {
             bitmap,
             width_pt: size.width_pt,
             height_pt: size.height_pt,
             scale,
         });
-        drop(page);
         let weight = rendered.bitmap.rgba.len();
         engine.renders.insert(key, rendered.clone(), weight);
         Ok((rendered, false))
@@ -307,66 +334,73 @@ pub fn crop_region(doc_id: &str, page_index: u32, area: Rect, scale: f32) -> Res
     {
         return Err(EngineError::InvalidArgument("region must be finite"));
     }
-    with_engine(|engine| {
-        let document = engine.document(doc_id)?;
-        let text = document.page_text(page_index)?;
-        let page = document.page(page_index)?;
-        let bounds = Rect {
-            x: 0.0,
-            y: 0.0,
-            width: page.width().value,
-            height: page.height().value,
-        };
-        let rect = bounds
-            .intersection(&area)
-            .ok_or(EngineError::InvalidArgument(
-                "region is empty or outside the page",
-            ))?;
-        let scale = scale.min(bitmap_scale_limit(rect.width, rect.height));
-        let bitmap = rasterise(&page, &rect, scale)?;
-        Ok(CroppedRegion {
-            data_uri: png_data_uri(&bitmap)?,
-            width_px: bitmap.width,
-            height_px: bitmap.height,
-            scale,
-            rect,
-            extracted_text: text.text_in(&rect),
-            citation: format!("{}#page={}", document.uri, page_index + 1),
-        })
+    let document = document(doc_id)?;
+    let size = document.page_size(page_index)?;
+    let bounds = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: size.width_pt,
+        height: size.height_pt,
+    };
+    let rect = bounds
+        .intersection(&area)
+        .ok_or(EngineError::InvalidArgument(
+            "region is empty or outside the page",
+        ))?;
+    let extracted_text = document.page_text(page_index)?.text_in(&rect);
+    let scale = scale.min(bitmap_scale_limit(rect.width, rect.height));
+    let bitmap = with_page(doc_id, page_index, |page| rasterise(page, &rect, scale))?;
+    Ok(CroppedRegion {
+        data_uri: png_data_uri(&bitmap)?,
+        width_px: bitmap.width,
+        height_px: bitmap.height,
+        scale,
+        rect,
+        extracted_text,
+        citation: format!("{}#page={}", document.uri, page_index + 1),
     })
 }
 
+fn document(doc_id: &str) -> Result<Arc<DocumentIndex>> {
+    DOCUMENTS
+        .read()
+        .get(doc_id)
+        .cloned()
+        .ok_or_else(|| EngineError::UnknownDocument(doc_id.to_owned()))
+}
+
+fn with_page<T>(doc_id: &str, page_index: u32, f: impl FnOnce(&PdfPage) -> Result<T>) -> Result<T> {
+    with_engine(|engine| f(&engine.page(doc_id, page_index)?))
+}
+
 impl Engine {
-    fn document(&mut self, doc_id: &str) -> Result<&mut OpenDocument> {
-        self.documents
-            .get_mut(doc_id)
-            .ok_or_else(|| EngineError::UnknownDocument(doc_id.to_owned()))
+    fn page(&self, doc_id: &str, page_index: u32) -> Result<PdfPage<'_>> {
+        let pdf = self
+            .documents
+            .get(doc_id)
+            .ok_or_else(|| EngineError::UnknownDocument(doc_id.to_owned()))?;
+        Ok(pdf.pages().get(page_index as i32)?)
     }
 }
 
-impl OpenDocument {
-    fn page_count(&self) -> u32 {
-        self.pdf.pages().len() as u32
-    }
-
-    fn page(&self, page_index: u32) -> Result<PdfPage<'_>> {
-        let page_count = self.page_count();
-        if page_index >= page_count {
-            return Err(EngineError::PageOutOfRange {
+impl DocumentIndex {
+    fn page_size(&self, page_index: u32) -> Result<&PageSize> {
+        self.pages
+            .get(page_index as usize)
+            .ok_or(EngineError::PageOutOfRange {
                 page_index,
-                page_count,
-            });
-        }
-        Ok(self.pdf.pages().get(page_index as i32)?)
+                page_count: self.pages.len() as u32,
+            })
     }
 
-    fn page_text(&mut self, page_index: u32) -> Result<Arc<PageText>> {
-        if let Some(text) = self.text.get(&page_index) {
+    /// `page_index` must be in range.
+    fn page_text(&self, page_index: u32) -> Result<&PageText> {
+        let text = &self.text[page_index as usize];
+        if let Some(text) = text.get() {
             return Ok(text);
         }
-        let text = Arc::new(extract_text(&self.page(page_index)?)?);
-        self.text.insert(page_index, text.clone(), 1);
-        Ok(text)
+        let extracted = with_page(&self.doc_id, page_index, extract_text)?;
+        Ok(text.get_or_init(|| extracted))
     }
 }
 

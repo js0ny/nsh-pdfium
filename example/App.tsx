@@ -88,6 +88,8 @@ function App() {
   const tocOpen = signal(true);
   const collapsed = signal<ReadonlySet<string>>(new Set());
   const query = signal("");
+  const results = signal(NO_RESULTS);
+  const searching = signal(false);
   const activeMatch = signal(0);
   const selection = signal<({ page: number } & SpanRange) | null>(null);
   const cropDraft = signal<{ page: number; rect: Rect } | null>(null);
@@ -95,12 +97,14 @@ function App() {
   const copied = signal("");
 
   const layouts = new Map<number, PageLayout>();
+  let searchTurn = 0;
 
+  const report = (err: unknown) => error.set(err instanceof Error ? err.message : String(err));
   const guard = <T,>(fallback: T, run: () => T): T => {
     try {
       return run();
     } catch (err) {
-      error.set(err instanceof Error ? err.message : String(err));
+      report(err);
       return fallback;
     }
   };
@@ -114,13 +118,6 @@ function App() {
     return layout;
   };
 
-  const results = computed(() => {
-    const current = doc();
-    const text = query().trim();
-    return current && text
-      ? guard(NO_RESULTS, () => searchPdf(current.doc_id, text))
-      : NO_RESULTS;
-  });
   const highlights = computed(() => {
     const pages = new Map<number, Highlight[]>();
     results().matches.forEach((match, index) => {
@@ -170,7 +167,7 @@ function App() {
     if (!opened) return;
     const previous = doc();
     layouts.clear();
-    query.set("");
+    void search("");
     selection.set(null);
     cropDraft.set(null);
     crop.set(null);
@@ -187,9 +184,27 @@ function App() {
     viewer.reveal(matches[next].page_index, matches[next].rects[0]);
   };
 
-  const search = (text: string) => {
+  const search = async (text: string) => {
+    const current = doc();
+    const turn = ++searchTurn;
+    const wanted = text.trim();
     query.set(text);
-    showMatch(0);
+    searching.set(!!current && !!wanted);
+    if (!current || !wanted) {
+      results.set(NO_RESULTS);
+      return;
+    }
+    try {
+      const found = await searchPdf(current.doc_id, wanted);
+      if (turn !== searchTurn) return;
+      results.set(found);
+      showMatch(0);
+    } catch (err) {
+      if (turn !== searchTurn) return;
+      results.set(NO_RESULTS);
+      report(err);
+    }
+    searching.set(false);
   };
 
   const toggleSection = (path: string) =>
@@ -204,9 +219,15 @@ function App() {
     else void openUrl(link.uri).catch((err) => error.set(String(err)));
   };
 
-  const cropPage = (page: number, area: Rect) => {
+  const cropPage = async (page: number, area: Rect) => {
     const current = doc();
-    if (current) crop.set(guard(null, () => cropRegion(current.doc_id, page, area, CROP_SCALE)));
+    if (!current) return;
+    try {
+      const region = await cropRegion(current.doc_id, page, area, CROP_SCALE);
+      if (doc() === current) crop.set(region);
+    } catch (err) {
+      if (doc() === current) report(err);
+    }
   };
 
   const copy = async (text: string, what: string) => {
@@ -218,6 +239,7 @@ function App() {
   const matchSummary = () => {
     const { matches, truncated } = results();
     if (!query().trim()) return "";
+    if (searching()) return "Searching…";
     if (matches.length === 0) return "No matches";
     return `${activeMatch() + 1} of ${matches.length}${truncated ? "+" : ""}`;
   };
@@ -252,7 +274,7 @@ function App() {
           accessibilityLabel="Search document"
           value={query()}
           placeholder="Search document"
-          onChange={(e) => search(e.value)}
+          onChange={(e) => void search(e.value)}
           onSubmit={() => showMatch(activeMatch() + 1)}
           class="w-44"
         />
@@ -322,7 +344,7 @@ function App() {
             layout={() => layoutOf(page())}
             onSelect={(range) => selection.set(range && { page: page(), ...range })}
             onCropChange={(rect) => cropDraft.set(rect && { page: page(), rect })}
-            onCrop={(area) => cropPage(page(), area)}
+            onCrop={(area) => void cropPage(page(), area)}
             onLink={followLink}
           />
         </>
