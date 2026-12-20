@@ -197,6 +197,20 @@ fn searches_across_lines_pages_and_scripts() {
 }
 
 #[test]
+fn follows_links_that_hold_a_goto_action() {
+    let info = open_generated(
+        "/MediaBox[0 0 200 200]/Annots[<</Type/Annot/Subtype/Link/Rect[10 10 60 30]\
+         /A<</S/GoTo/D[3 0 R/XYZ 0 100 0]>>>>]",
+        "50 100 Td (Go) Tj",
+        "",
+    );
+    let links = page_layout(&info.doc_id, 0).unwrap().links;
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].target, LinkTarget::Page { page_index: 0 });
+    close(&info.doc_id).unwrap();
+}
+
+#[test]
 fn renders_at_device_scale_and_caches() {
     let info = open(SAMPLE).unwrap();
     let (first, cached) = render_page(&info.doc_id, 0, 2.0).unwrap();
