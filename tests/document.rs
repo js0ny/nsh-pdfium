@@ -4,7 +4,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use nsh_pdfium::{
     DocumentInfo, EngineError, LinkTarget, PageLayout, Rect, close, crop_region, open, page_layout,
-    render_page, search,
+    png_data_uri, render_page, search,
 };
 
 const SAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/example/sample.pdf");
@@ -215,8 +215,18 @@ fn renders_at_device_scale_and_caches() {
     let info = open(SAMPLE).unwrap();
     let (first, cached) = render_page(&info.doc_id, 0, 2.0).unwrap();
     assert!(!cached);
-    assert_eq!((first.width_px, first.height_px), (1191, 1684));
+    assert_eq!((first.bitmap.width, first.bitmap.height), (1191, 1684));
     assert!((first.scale - 2.0).abs() < 1e-3);
+    assert_eq!(first.bitmap.rgba.len(), 1191 * 1684 * 4);
+    assert!(
+        first
+            .bitmap
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[3] == 255)
+    );
 
     let (again, cached) = render_page(&info.doc_id, 0, 2.0).unwrap();
     assert!(cached);
@@ -227,11 +237,11 @@ fn renders_at_device_scale_and_caches() {
     assert!(render_page(&info.doc_id, 0, 2.0003).unwrap().1);
     let (odd, cached) = render_page(&info.doc_id, 0, 1.37).unwrap();
     assert!(!cached);
-    assert_eq!((odd.width_px, odd.height_px), (815, 1153));
+    assert_eq!((odd.bitmap.width, odd.bitmap.height), (815, 1153));
 
     let (huge, _) = render_page(&info.doc_id, 0, 100.0).unwrap();
     assert!(huge.scale < 100.0);
-    assert!(huge.width_px * huge.height_px < 41_000_000);
+    assert!(huge.bitmap.width * huge.bitmap.height < 41_000_000);
 
     for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
         assert!(render_page(&info.doc_id, 0, scale).is_err());
@@ -298,7 +308,7 @@ fn text_boxes_follow_crop_boxes_and_page_rotation() {
         let word = page_layout(&info.doc_id, 0).unwrap().spans.remove(0);
         assert_eq!(word.text, "Rotated");
         let (render, _) = render_page(&info.doc_id, 0, 2.0).unwrap();
-        let ink = Bitmap::decode(&render.data_uri).ink(2.0);
+        let ink = Bitmap::decode(&png_data_uri(&render.bitmap).unwrap()).ink(2.0);
         assert!(
             encloses(&word.rect, &ink, 1.0),
             "rotation {rotation}: {:?} does not enclose {ink:?}",

@@ -12,8 +12,8 @@ use serde::Serialize;
 use tokio::sync::Semaphore;
 
 pub use crate::engine::{
-    EngineError, close, crop_region, open, page_layout, page_size, raster_scale, render_page,
-    search, whole_pixel_scale,
+    EngineError, close, crop_region, open, page_layout, page_size, png_data_uri, raster_scale,
+    render_page, search, whole_pixel_scale,
 };
 pub use crate::types::*;
 
@@ -37,9 +37,13 @@ struct ErrPayload {
 }
 
 #[derive(Serialize)]
-struct RenderPayload<'a> {
-    #[serde(flatten)]
-    page: &'a RenderedPage,
+struct RenderPayload {
+    data_uri: String,
+    width_px: u32,
+    height_px: u32,
+    width_pt: f32,
+    height_pt: f32,
+    scale: f32,
     cached: bool,
 }
 
@@ -97,13 +101,19 @@ impl PdfDocument {
     /// `scale` in the result is the one used:
     /// `{ ok, data_uri, width_px, height_px, width_pt, height_pt, scale, cached }`.
     pub fn render_page_json(doc_id: String, page_index: u32, scale: f32) -> String {
-        match render_page(&doc_id, page_index, scale) {
-            Ok((page, cached)) => respond(Ok(RenderPayload {
-                page: &page,
-                cached,
-            })),
-            Err(err) => respond::<Closed>(Err(err)),
-        }
+        respond(
+            render_page(&doc_id, page_index, scale).and_then(|(page, cached)| {
+                Ok(RenderPayload {
+                    data_uri: png_data_uri(&page.bitmap)?,
+                    width_px: page.bitmap.width,
+                    height_px: page.bitmap.height,
+                    width_pt: page.width_pt,
+                    height_pt: page.height_pt,
+                    scale: page.scale,
+                    cached,
+                })
+            }),
+        )
     }
 
     /// Crops a region to PNG with the text inside it:
@@ -156,21 +166,31 @@ struct RasterKey {
 #[derive(Debug, Clone, PartialEq)]
 struct Raster {
     key: RasterKey,
-    page: Arc<RenderedPage>,
+    image: ImageSrc,
 }
 
-async fn rasterise(key: &RasterKey) -> Result<Arc<RenderedPage>, String> {
+/// Shares a cached page's pixels with the image that shows them.
+struct PagePixels(Arc<RenderedPage>);
+
+impl AsRef<[u8]> for PagePixels {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.bitmap.rgba
+    }
+}
+
+async fn rasterise(key: &RasterKey) -> Result<ImageSrc, String> {
     let _turn = RENDER_TURN.acquire().await.map_err(|err| err.to_string())?;
     let RasterKey {
         doc_id,
         page_index,
         scale,
     } = key.clone();
-    blocking(move || render_page(doc_id.as_str(), page_index, scale))
+    let (page, _) = blocking(move || render_page(doc_id.as_str(), page_index, scale))
         .await
         .map_err(|err| err.to_string())?
-        .map(|(page, _)| page)
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    let (width, height) = (page.bitmap.width, page.bitmap.height);
+    Ok(ImageSrc::rgba(width, height, PagePixels(page)))
 }
 
 /// A page laid out at `zoom` to the nearest device pixel, rendered in the background for the screen's pixel density
@@ -206,11 +226,14 @@ pub fn PdfPage(props: PdfPageProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                 if refining {
                     timer(ZOOM_SETTLE).await;
                 }
-                let page = rasterise(&key).await?;
+                let image = rasterise(&key).await?;
                 rasters.update(|rasters| {
+                    rasters.retain(|shown| {
+                        shown.key.page_index == key.page_index && shown.key.doc_id == key.doc_id
+                    });
                     rasters.truncate(1);
                     if rasters.first().is_none_or(|shown| shown.key != key) {
-                        rasters.push(Raster { key, page });
+                        rasters.push(Raster { key, image });
                     }
                 });
                 Ok::<_, String>(())
@@ -241,9 +264,12 @@ pub fn PdfPage(props: PdfPageProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                     .filter(of_page)
                     .collect::<Vec<_>>()
             },
-            |raster: &Raster| raster.page.width_px,
+            |raster: &Raster| {
+                let key = &raster.key;
+                (key.doc_id.clone(), key.page_index, key.scale.to_bits())
+            },
             move |raster, _| {
-                image(move || ImageSrc::from(raster.get().page.data_uri.clone()))
+                image(move || raster.get().image)
                     .absolute()
                     .top(px(0.0))
                     .left(px(0.0))

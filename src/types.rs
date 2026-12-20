@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::Serialize;
 
 /// A rectangle in logical page points, measured from the top-left corner of the page as displayed.
@@ -138,11 +140,23 @@ pub struct SearchResults {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// Opaque RGBA pixels, rows top to bottom without padding.
+#[derive(Clone, PartialEq)]
+pub struct Bitmap {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl fmt::Debug for Bitmap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Bitmap({}x{})", self.width, self.height)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct RenderedPage {
-    pub data_uri: String,
-    pub width_px: u32,
-    pub height_px: u32,
+    pub bitmap: Bitmap,
     pub width_pt: f32,
     pub height_pt: f32,
     /// Effective scale: lower than requested when the bitmap would exceed the size limit.

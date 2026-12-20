@@ -16,8 +16,8 @@ use url::Url;
 use crate::cache::LruCache;
 use crate::text::PageText;
 use crate::types::{
-    CroppedRegion, DocumentInfo, LinkTarget, PageLayout, PageSize, PdfLink, Rect, RenderedPage,
-    SearchResults, TocNode,
+    Bitmap, CroppedRegion, DocumentInfo, LinkTarget, PageLayout, PageSize, PdfLink, Rect,
+    RenderedPage, SearchResults, TocNode,
 };
 
 pub const DEFAULT_MAX_MATCHES: u32 = 200;
@@ -284,17 +284,15 @@ pub fn render_page(doc_id: &str, page_index: u32, scale: f32) -> Result<(Arc<Ren
             width: size.width_pt,
             height: size.height_pt,
         };
-        let image = render_area(&page, &area, scale)?;
+        let bitmap = rasterise(&page, &area, scale)?;
         let rendered = Arc::new(RenderedPage {
-            data_uri: image.data_uri,
-            width_px: image.width,
-            height_px: image.height,
+            bitmap,
             width_pt: size.width_pt,
             height_pt: size.height_pt,
             scale,
         });
         drop(page);
-        let weight = rendered.data_uri.len();
+        let weight = rendered.bitmap.rgba.len();
         engine.renders.insert(key, rendered.clone(), weight);
         Ok((rendered, false))
     })
@@ -325,11 +323,11 @@ pub fn crop_region(doc_id: &str, page_index: u32, area: Rect, scale: f32) -> Res
                 "region is empty or outside the page",
             ))?;
         let scale = scale.min(bitmap_scale_limit(rect.width, rect.height));
-        let image = render_area(&page, &rect, scale)?;
+        let bitmap = rasterise(&page, &rect, scale)?;
         Ok(CroppedRegion {
-            data_uri: image.data_uri,
-            width_px: image.width,
-            height_px: image.height,
+            data_uri: png_data_uri(&bitmap)?,
+            width_px: bitmap.width,
+            height_px: bitmap.height,
             scale,
             rect,
             extracted_text: text.text_in(&rect),
@@ -520,55 +518,48 @@ fn metadata(pdf: &PdfDocument, tag: PdfDocumentMetadataTagType) -> Option<String
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-struct RenderedImage {
-    data_uri: String,
-    width: u32,
-    height: u32,
-}
-
 fn bitmap_scale_limit(width_pt: f32, height_pt: f32) -> f32 {
     (MAX_BITMAP_PIXELS / (width_pt * height_pt)).sqrt()
 }
 
-fn render_area(page: &PdfPage, area: &Rect, scale: f32) -> Result<RenderedImage> {
+fn rasterise(page: &PdfPage, area: &Rect, scale: f32) -> Result<Bitmap> {
     let left = (area.x * scale).floor() as i32;
     let top = (area.y * scale).floor() as i32;
     let width = ((area.width * scale).round() as i32).max(1);
     let height = ((area.height * scale).round() as i32).max(1);
 
-    let mut bitmap = PdfBitmap::empty(width, height, PdfBitmapFormat::BGR)?;
+    // Four bytes a pixel leave no padding between rows, and reversed they are RGBA.
+    let mut bitmap = PdfBitmap::empty(width, height, PdfBitmapFormat::BGRA)?;
     let config = PdfRenderConfig::new()
-        .set_format(PdfBitmapFormat::BGR)
+        .set_format(PdfBitmapFormat::BGRA)
         .set_reverse_byte_order(true)
         .scale_page_by_factor(scale)
         .set_origin(-left, -top);
     page.render_into_bitmap_with_config(&mut bitmap, &config)?;
-
-    let pixels = bitmap.as_raw_bytes();
-    // PDFium pads each row to a multiple of four bytes.
-    let stride = pixels.len() / height as usize;
-    let rgb = pixels
-        .chunks(stride)
-        .map(|row| &row[..width as usize * 3])
-        .collect::<Vec<_>>()
-        .concat();
-    let (width, height) = (width as u32, height as u32);
-    Ok(RenderedImage {
-        data_uri: png_data_uri(&rgb, width, height)?,
-        width,
-        height,
+    Ok(Bitmap {
+        width: width as u32,
+        height: height as u32,
+        rgba: bitmap.as_raw_bytes(),
     })
 }
 
-fn png_data_uri(rgb: &[u8], width: u32, height: u32) -> Result<String> {
+/// Encodes an opaque bitmap for JavaScript, which has no other way to show one.
+pub fn png_data_uri(bitmap: &Bitmap) -> Result<String> {
+    let rgb: Vec<u8> = bitmap
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|&[r, g, b, _]| [r, g, b])
+        .collect();
     let mut bytes = Vec::new();
-    let mut encoder = png::Encoder::new(&mut bytes, width, height);
+    let mut encoder = png::Encoder::new(&mut bytes, bitmap.width, bitmap.height);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fast);
     encoder
         .write_header()
-        .and_then(|mut writer| writer.write_image_data(rgb))
+        .and_then(|mut writer| writer.write_image_data(&rgb))
         .map_err(|err| EngineError::Pdfium(format!("PNG encoding failed: {err}")))?;
     Ok(format!(
         "data:image/png;base64,{}",
