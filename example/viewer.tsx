@@ -104,7 +104,15 @@ export function createViewer() {
     batch(() => {
       change();
       const point = held && stack()?.place(held);
-      if (point) scrollTo({ x: point.x - anchor.x, y: point.y - anchor.y });
+      if (!point) return;
+      const x = clampX(point.x - anchor.x);
+      const y = clampY(point.y - anchor.y);
+      // Scrolling an axis that has not moved would stop a jump still gliding along it.
+      const movesX = Math.abs(x - start.x) >= 1;
+      const movesY = Math.abs(y - start.y) >= 1;
+      offset.set({ x: movesX ? x : start.x, y: movesY ? y : start.y });
+      if (movesX) horizontal?.scrollTo({ x, animated: false });
+      if (movesY) vertical?.scrollTo({ y, animated: false });
     });
   };
 
