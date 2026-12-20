@@ -851,7 +851,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nsh-pdf"
+name = "nsh-pdfium"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
@@ -861,6 +861,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "tokio",
  "url",
 ]
 

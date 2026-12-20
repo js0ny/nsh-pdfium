@@ -2,10 +2,10 @@
   "version": 2,
   "packages": [
     {
-      "name": "nsh-pdf",
+      "name": "nsh-pdfium",
       "version": "0.1.0",
       "path": "..",
-      "module": "nsh-pdf"
+      "module": "nsh-pdfium"
     }
   ]
 }

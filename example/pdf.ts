@@ -1,6 +1,6 @@
-import { PdfDocument } from "nsh-pdf";
+import { PdfDocument } from "nsh-pdfium";
+import type { Point, Rect } from "./geometry";
 
-export type Rect = { x: number; y: number; width: number; height: number };
 export type TocNode = { title: string; page_index?: number; uri?: string; children: TocNode[] };
 export type TextSpan = Rect & { text: string; line: number; space_after: boolean };
 export type PdfLink = Rect & ({ kind: "page"; page_index: number } | { kind: "uri"; uri: string });
@@ -45,18 +45,6 @@ export const searchPdf = (docId: string, query: string) =>
   unwrap<SearchResults>(PdfDocument.searchJson(docId, query));
 export const cropRegion = (docId: string, page: number, r: Rect, scale: number) =>
   unwrap<CroppedRegion>(PdfDocument.cropRegionJson(docId, page, r.x, r.y, r.width, r.height, scale));
-
-export type Point = { x: number; y: number };
-
-export const rectBetween = (a: Point, b: Point): Rect => ({
-  x: Math.min(a.x, b.x),
-  y: Math.min(a.y, b.y),
-  width: Math.abs(a.x - b.x),
-  height: Math.abs(a.y - b.y),
-});
-
-export const contains = (r: Rect, p: Point) =>
-  p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height;
 
 /** The span under `p`, or the closest one, favouring spans on the same line. */
 export function nearestSpan(spans: TextSpan[], p: Point): number {

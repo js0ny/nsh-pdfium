@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use nsh_pdf::{
+use nsh_pdfium::{
     DocumentInfo, EngineError, LinkTarget, PageLayout, Rect, close, crop_region, open, page_layout,
     render_page, search,
 };
@@ -63,7 +63,7 @@ fn open_generated(page_attributes: &str, text_operators: &str, to_unicode: &str)
         to_unicode.len()
     );
     let path = std::env::temp_dir().join(format!(
-        "nsh-pdf-{}-{}.pdf",
+        "nsh-pdfium-{}-{}.pdf",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
@@ -202,12 +202,18 @@ fn renders_at_device_scale_and_caches() {
     let (first, cached) = render_page(&info.doc_id, 0, 2.0).unwrap();
     assert!(!cached);
     assert_eq!((first.width_px, first.height_px), (1191, 1684));
-    assert_eq!(first.scale, 2.0);
+    assert!((first.scale - 2.0).abs() < 1e-3);
 
     let (again, cached) = render_page(&info.doc_id, 0, 2.0).unwrap();
     assert!(cached);
     assert_eq!(first, again);
     assert!(!render_page(&info.doc_id, 0, 1.0).unwrap().1);
+
+    // A change of zoom too small to add a pixel shares the bitmap; a visible one does not.
+    assert!(render_page(&info.doc_id, 0, 2.0003).unwrap().1);
+    let (odd, cached) = render_page(&info.doc_id, 0, 1.37).unwrap();
+    assert!(!cached);
+    assert_eq!((odd.width_px, odd.height_px), (815, 1153));
 
     let (huge, _) = render_page(&info.doc_id, 0, 100.0).unwrap();
     assert!(huge.scale < 100.0);

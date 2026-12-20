@@ -1,12 +1,36 @@
 {
-  "name": "nsh-pdf-example",
-  "id": "dev.nsh.pdf.example",
+  "name": "nsh-pdfium-example",
+  "id": "dev.nsh.pdfium.example",
   "version": "0.1.0",
   "build": 1,
-  "appearance": "dark",
   "dependencies": {
-    "nsh-pdf": {
+    "nsh-pdfium": {
       "path": ".."
+    }
+  },
+  "theme": {
+    "cssVars": {
+      "theme": {
+        "radius": "6px",
+        "paper": "#ffffff",
+        "match": "#facc15",
+        "match-active": "#f97316",
+        "selection": "#0ea5e9",
+        "crop": "#0d9488"
+      },
+      "light": {
+        "canvas": "#e4e4e7",
+        "primary": "#0f766e",
+        "primary-foreground": "#ffffff",
+        "ring": "#0d9488"
+      },
+      "dark": {
+        "canvas": "#09090b",
+        "background": "#18181b",
+        "primary": "#5eead4",
+        "primary-foreground": "#042f2e",
+        "ring": "#2dd4bf"
+      }
     }
   }
 }

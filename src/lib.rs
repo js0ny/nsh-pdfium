@@ -3,14 +3,21 @@ pub mod engine;
 mod text;
 pub mod types;
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 use serde::Serialize;
+use tokio::sync::Semaphore;
 
-pub use crate::engine::{EngineError, close, crop_region, open, page_layout, render_page, search};
+pub use crate::engine::{
+    EngineError, close, crop_region, open, page_layout, page_size, raster_scale, render_page,
+    search, whole_pixel_scale,
+};
 pub use crate::types::*;
 
-#[native_module("nsh-pdf")]
+#[native_module("nsh-pdfium")]
 fn native(registry: &mut Registry) {
     registry.module::<PdfDocument>();
     registry.register::<PdfPage>();
@@ -86,7 +93,8 @@ impl PdfDocument {
         ))
     }
 
-    /// Renders a page at `scale` device pixels per point (multiply zoom by `pixelRatio()`):
+    /// Renders a page at about `scale` device pixels per point (multiply zoom by `pixelRatio()`);
+    /// `scale` in the result is the one used:
     /// `{ ok, data_uri, width_px, height_px, width_pt, height_pt, scale, cached }`.
     pub fn render_page_json(doc_id: String, page_index: u32, scale: f32) -> String {
         match render_page(&doc_id, page_index, scale) {
@@ -131,8 +139,43 @@ pub struct PdfPageProps {
     pub zoom: Prop<f32>,
 }
 
-/// A page at its logical size, rendered for the screen's pixel density without passing the bitmap
-/// through JavaScript.
+/// How long the zoom has to rest before a page that already shows a bitmap is rendered again.
+const ZOOM_SETTLE: Duration = Duration::from_millis(120);
+
+/// Pages take turns before they reach PDFium's lock, so one that is unmounted or zoomed again
+/// while it waits drops out of the queue instead of being rendered for nothing.
+static RENDER_TURN: Semaphore = Semaphore::const_new(1);
+
+#[derive(Debug, Clone, PartialEq)]
+struct RasterKey {
+    doc_id: SharedString,
+    page_index: u32,
+    scale: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Raster {
+    key: RasterKey,
+    page: Arc<RenderedPage>,
+}
+
+async fn rasterise(key: &RasterKey) -> Result<Arc<RenderedPage>, String> {
+    let _turn = RENDER_TURN.acquire().await.map_err(|err| err.to_string())?;
+    let RasterKey {
+        doc_id,
+        page_index,
+        scale,
+    } = key.clone();
+    blocking(move || render_page(doc_id.as_str(), page_index, scale))
+        .await
+        .map_err(|err| err.to_string())?
+        .map(|(page, _)| page)
+        .map_err(|err| err.to_string())
+}
+
+/// A page laid out at `zoom` to the nearest device pixel, rendered in the background for the screen's pixel density
+/// without passing the bitmap through JavaScript. While the zoom changes the current bitmap is
+/// stretched, and it stays until its sharp replacement is ready to be drawn.
 #[component]
 pub fn PdfPage(props: PdfPageProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let PdfPageProps {
@@ -141,22 +184,86 @@ pub fn PdfPage(props: PdfPageProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         zoom,
     } = props;
 
-    view().child(dynamic(move || {
-        let zoom = zoom.get();
-        match render_page(
-            doc_id.get().as_str(),
-            page_index.get(),
-            zoom * pixel_ratio(),
-        ) {
-            Ok((page, _)) => {
-                let (width, height) = (px(page.width_pt * zoom), px(page.height_pt * zoom));
-                image(ImageSrc::from(page.data_uri.clone()).size(Size::new(width, height)))
+    let size = computed(move || page_size(doc_id.get().as_str(), page_index.get()));
+    let wanted = computed(move || {
+        let size = size.get().ok()?;
+        Some(RasterKey {
+            doc_id: doc_id.get(),
+            page_index: page_index.get(),
+            scale: raster_scale(&size, zoom.get() * pixel_ratio()),
+        })
+    });
+    let rasters = signal(Vec::<Raster>::new());
+    let of_page = move |raster: &Raster| {
+        raster.key.page_index == page_index.get() && raster.key.doc_id == doc_id.get()
+    };
+
+    let render = resource(
+        move || wanted.get(),
+        move |key: RasterKey, _| {
+            let refining = untracked(|| rasters.get().iter().any(of_page));
+            async move {
+                if refining {
+                    timer(ZOOM_SETTLE).await;
+                }
+                let page = rasterise(&key).await?;
+                rasters.update(|rasters| {
+                    rasters.truncate(1);
+                    if rasters.first().is_none_or(|shown| shown.key != key) {
+                        rasters.push(Raster { key, page });
+                    }
+                });
+                Ok::<_, String>(())
+            }
+        },
+    );
+
+    // Rounded as the bitmap is: one pixel of difference would blur the whole page.
+    let side = move |points: fn(&PageSize) -> f32| {
+        size.get().map_or(px(0.0), |size| {
+            let ratio = pixel_ratio();
+            let scale = whole_pixel_scale(&size, zoom.get() * ratio);
+            px((points(&size) * scale).round() / ratio)
+        })
+    };
+    let width = move || side(|size| size.width_pt);
+    let height = move || side(|size| size.height_pt);
+
+    view()
+        .flex_none()
+        .w(width)
+        .h(height)
+        .child(each(
+            move || {
+                rasters
+                    .get()
+                    .into_iter()
+                    .filter(of_page)
+                    .collect::<Vec<_>>()
+            },
+            |raster: &Raster| raster.page.width_px,
+            move |raster, _| {
+                image(move || ImageSrc::from(raster.get().page.data_uri.clone()))
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
                     .w(width)
                     .h(height)
-                    .flex_none()
-                    .into_element()
+                    .on_load(move |_: &Size<DevicePixels>| {
+                        let loaded = raster.get().key;
+                        rasters.update(|rasters| {
+                            if let Some(index) = rasters.iter().position(|r| r.key == loaded) {
+                                rasters.drain(..index);
+                            }
+                        });
+                    })
+            },
+        ))
+        .child(dynamic(move || {
+            let error = size.get().err().map(|err| err.to_string());
+            match error.or_else(|| render.error()) {
+                Some(error) => text(error).into_element(),
+                None => view().absolute().into_element(),
             }
-            Err(err) => text(err.to_string()).into_element(),
-        }
-    }))
+        }))
 }

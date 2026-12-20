@@ -1,83 +1,100 @@
-import {
-  Clipboard,
-  computed,
-  host,
-  Image,
-  mount,
-  openUrl,
-  Scroll,
-  type ScrollRef,
-  signal,
-  Text,
-  View,
-} from "nsh";
-import { Button, Input } from "nsh/base";
-import { PdfPage } from "nsh-pdf";
+import { Clipboard, computed, host, Image, keymap, mount, openUrl, Scroll, signal, Text, View } from "nsh";
+import { Window } from "nsh/desktop";
+import { PdfPage } from "nsh-pdfium";
+import { MAX_ZOOM, MIN_ZOOM, type Rect } from "./geometry";
+import chevronRight from "./icons/chevron-right.svg";
+import contents from "./icons/contents.svg";
+import minus from "./icons/minus.svg";
+import plus from "./icons/plus.svg";
+import { type Highlight, type Mode, PageLayer, type SpanRange } from "./page-layer";
 import {
   closePdf,
-  contains,
   cropRegion,
   type CroppedRegion,
-  type DocumentInfo,
   lineRects,
-  nearestSpan,
   openPdf,
   pageLayout,
   type PageLayout,
   type PdfLink,
-  type Point,
-  type Rect,
-  rectBetween,
   searchPdf,
   type SearchResults,
   spansText,
   type TocNode,
 } from "./pdf";
+import { Button, Code, IconButton, RowButton, SectionTitle, Slider, TextField } from "./ui";
+import { createViewer, type Viewer, ViewerViewport } from "./viewer";
 
 const { document: requested } = host.params as { document?: string };
 const INITIAL_DOCUMENT = requested ?? new URL("./sample.pdf", import.meta.url).href;
-const ZOOM_LEVELS = [0.75, 1, 1.5] as const;
 const CROP_SCALE = 3;
-const DRAG_THRESHOLD = 4;
-const PAGE_MARGIN = 24;
 
 const EMPTY_LAYOUT: PageLayout = { width_pt: 0, height_pt: 0, spans: [], links: [] };
 const NO_RESULTS: SearchResults = { matches: [], truncated: false };
 
-type Mode = "select" | "crop";
 type TocRow = { node: TocNode; depth: number; path: string };
-
-const button =
-  "rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-40";
-const activeButton =
-  "rounded-md border border-teal-500 bg-teal-500/20 px-2.5 py-1 text-xs font-medium text-teal-200";
-const label = "text-xs font-semibold text-zinc-400";
-const codeBlock =
-  "select-text rounded-md border border-zinc-800 bg-zinc-950 p-2 font-mono text-xs text-zinc-300";
 
 /** Pretty-printed JSON with each rectangle kept on one line. */
 const formatCitation = (citation: object) =>
   JSON.stringify(citation, null, 2).replace(/\[[\d\s,.-]+\]/g, (rect) => rect.replace(/\s+/g, ""));
 
+function ZoomControls(props: { viewer: Viewer }) {
+  const { zoom, zoomMode, setZoom, stepZoom } = props.viewer;
+  const draft = signal<string | null>(null);
+  const percent = () => String(Math.round(zoom() * 1000) / 10);
+
+  const commit = () => {
+    const value = Number.parseFloat(draft() ?? "");
+    draft.set(null);
+    if (Number.isFinite(value)) setZoom(value / 100);
+  };
+
+  return (
+    <View class="flex-row items-center gap-1.5">
+      <IconButton testID="zoom-out" label="Zoom out" icon={minus} disabled={zoom() <= MIN_ZOOM} onPress={() => stepZoom(-1)} />
+      <View class="w-28">
+        <Slider
+          testID="zoom-slider"
+          accessibilityLabel="Zoom"
+          min={MIN_ZOOM}
+          max={MAX_ZOOM}
+          step={0}
+          scale="logarithmic"
+          value={zoom()}
+          onChange={({ value }) => typeof value === "number" && setZoom(value)}
+        />
+      </View>
+      <IconButton testID="zoom-in" label="Zoom in" icon={plus} disabled={zoom() >= MAX_ZOOM} onPress={() => stepZoom(1)} />
+      <TextField
+        testID="zoom-input"
+        accessibilityLabel="Zoom percentage"
+        value={draft() ?? percent()}
+        onChange={(e) => draft.set(e.value)}
+        onSubmit={commit}
+        onBlur={commit}
+        class="w-14 text-right"
+      />
+      <Text class="text-xs text-muted-foreground">%</Text>
+      <Button testID="fit-width" label="Fit width" selected={zoomMode() === "width"} onPress={() => setZoom("width")} />
+      <Button testID="fit-page" label="Fit page" selected={zoomMode() === "page"} onPress={() => setZoom("page")} />
+    </View>
+  );
+}
+
 function App() {
-  const doc = signal<DocumentInfo | null>(null);
+  const viewer = createViewer();
+  const { document: doc, currentPage } = viewer;
   const error = signal("");
-  const page = signal(0);
-  const zoom = signal<number>(1);
   const mode = signal<Mode>("select");
   const tocOpen = signal(true);
   const collapsed = signal<ReadonlySet<string>>(new Set());
   const query = signal("");
   const activeMatch = signal(0);
-  const selection = signal<{ anchor: number; focus: number } | null>(null);
-  const cropDraft = signal<Rect | null>(null);
+  const selection = signal<({ page: number } & SpanRange) | null>(null);
+  const cropDraft = signal<{ page: number; rect: Rect } | null>(null);
   const crop = signal<CroppedRegion | null>(null);
-  const hoveredLink = signal<PdfLink | null>(null);
   const copied = signal("");
 
-  let scroller: ScrollRef | undefined;
-  let dragStart: Point | null = null;
-  let dragged = false;
+  const layouts = new Map<number, PageLayout>();
 
   const guard = <T,>(fallback: T, run: () => T): T => {
     try {
@@ -88,10 +105,15 @@ function App() {
     }
   };
 
-  const layout = computed(() => {
+  const layoutOf = (page: number): PageLayout => {
     const current = doc();
-    return current ? guard(EMPTY_LAYOUT, () => pageLayout(current.doc_id, page())) : EMPTY_LAYOUT;
-  });
+    const known = layouts.get(page);
+    if (known || !current) return known ?? EMPTY_LAYOUT;
+    const layout = guard(EMPTY_LAYOUT, () => pageLayout(current.doc_id, page));
+    layouts.set(page, layout);
+    return layout;
+  };
+
   const results = computed(() => {
     const current = doc();
     const text = query().trim();
@@ -99,31 +121,35 @@ function App() {
       ? guard(NO_RESULTS, () => searchPdf(current.doc_id, text))
       : NO_RESULTS;
   });
-  const pageHighlights = computed(() =>
-    results().matches.flatMap((match, index) =>
-      match.page_index === page()
-        ? match.rects.map((rect) => ({ rect, active: index === activeMatch() }))
-        : [],
-    ),
-  );
-  const selectedSpans = computed(() => {
+  const highlights = computed(() => {
+    const pages = new Map<number, Highlight[]>();
+    results().matches.forEach((match, index) => {
+      const onPage = pages.get(match.page_index) ?? [];
+      onPage.push(...match.rects.map((rect) => ({ rect, active: index === activeMatch() })));
+      pages.set(match.page_index, onPage);
+    });
+    return pages;
+  });
+  const selected = computed(() => {
     const range = selection();
-    if (!range) return [];
+    if (!range) return null;
     const start = Math.min(range.anchor, range.focus);
-    return layout().spans.slice(start, Math.max(range.anchor, range.focus) + 1);
+    const end = Math.max(range.anchor, range.focus) + 1;
+    const spans = layoutOf(range.page).spans.slice(start, end);
+    return spans.length > 0 ? { page: range.page, spans, rects: lineRects(spans) } : null;
   });
   const citation = computed(() => {
     const current = doc();
-    const spans = selectedSpans();
-    if (!current || spans.length === 0) return null;
+    const text = selected();
+    if (!current || !text) return null;
     return {
       type: "resource",
-      uri: `${current.uri}#page=${page() + 1}`,
+      uri: `${current.uri}#page=${text.page + 1}`,
       locator: {
-        page: page() + 1,
-        rects: lineRects(spans).map((r) => [r.x, r.y, r.width, r.height].map(Math.round)),
+        page: text.page + 1,
+        rects: text.rects.map((r) => [r.x, r.y, r.width, r.height].map(Math.round)),
       },
-      inline_text: spansText(spans),
+      inline_text: spansText(text.spans),
     };
   });
   const tocRows = computed(() => {
@@ -138,30 +164,18 @@ function App() {
     return rows;
   });
 
-  const goTo = (target: number, y = 0) => {
-    const last = (doc()?.page_count ?? 1) - 1;
-    const next = Math.min(Math.max(target, 0), last);
-    if (next !== page()) {
-      page.set(next);
-      selection.set(null);
-      cropDraft.set(null);
-      hoveredLink.set(null);
-    }
-    scroller?.scrollTo({ y: Math.max(0, y * zoom() - 120), animated: false });
-  };
-
   const load = (path: string) => {
     error.set("");
     const opened = guard(null, () => openPdf(path));
     if (!opened) return;
     const previous = doc();
+    layouts.clear();
     query.set("");
     selection.set(null);
     cropDraft.set(null);
     crop.set(null);
     collapsed.set(new Set<string>());
-    page.set(0);
-    doc.set(opened);
+    viewer.show(opened);
     if (previous) closePdf(previous.doc_id);
   };
 
@@ -170,7 +184,7 @@ function App() {
     if (matches.length === 0) return;
     const next = (index + matches.length) % matches.length;
     activeMatch.set(next);
-    goTo(matches[next].page_index, matches[next].rects[0]?.y);
+    viewer.reveal(matches[next].page_index, matches[next].rects[0]);
   };
 
   const search = (text: string) => {
@@ -186,8 +200,13 @@ function App() {
     });
 
   const followLink = (link: PdfLink) => {
-    if (link.kind === "page") goTo(link.page_index);
+    if (link.kind === "page") viewer.reveal(link.page_index);
     else void openUrl(link.uri).catch((err) => error.set(String(err)));
+  };
+
+  const cropPage = (page: number, area: Rect) => {
+    const current = doc();
+    if (current) crop.set(guard(null, () => cropRegion(current.doc_id, page, area, CROP_SCALE)));
   };
 
   const copy = async (text: string, what: string) => {
@@ -196,71 +215,6 @@ function App() {
     setTimeout(() => copied.set(""), 1500);
   };
 
-  const toPage = (e: { locationX: number; locationY: number }): Point => ({
-    x: e.locationX / zoom(),
-    y: e.locationY / zoom(),
-  });
-
-  const beginDrag = (point: Point) => {
-    dragStart = point;
-    dragged = false;
-    if (mode() === "crop") {
-      cropDraft.set(null);
-    }
-  };
-
-  const updateDrag = (point: Point) => {
-    if (!dragStart) return;
-    dragged ||= Math.hypot(point.x - dragStart.x, point.y - dragStart.y) * zoom() > DRAG_THRESHOLD;
-    if (!dragged) return;
-    if (mode() === "crop") {
-      cropDraft.set(rectBetween(dragStart, point));
-      return;
-    }
-    const { spans } = layout();
-    if (spans.length > 0) {
-      selection.set({ anchor: nearestSpan(spans, dragStart), focus: nearestSpan(spans, point) });
-    }
-  };
-
-  const endDrag = (point: Point) => {
-    if (!dragStart) return;
-    updateDrag(point);
-    dragStart = null;
-    if (mode() === "crop") {
-      const area = cropDraft();
-      const current = doc();
-      if (dragged && area && current) {
-        crop.set(guard(null, () => cropRegion(current.doc_id, page(), area, CROP_SCALE)));
-      }
-      return;
-    }
-    if (dragged) return;
-    const link = layout().links.find((candidate) => contains(candidate, point));
-    if (link) {
-      followLink(link);
-      return;
-    }
-    const hit = layout().spans.findIndex((span) => contains(span, point));
-    selection.set(hit < 0 ? null : { anchor: hit, focus: hit });
-  };
-
-  const cancelDrag = () => {
-    dragStart = null;
-    cropDraft.set(null);
-  };
-
-  const box = (rect: Rect) => ({
-    position: "absolute" as const,
-    left: rect.x * zoom(),
-    top: rect.y * zoom(),
-    width: rect.width * zoom(),
-    height: rect.height * zoom(),
-  });
-
-  const cursor = () =>
-    mode() === "crop" ? "crosshair" : hoveredLink() ? "pointer" : "text";
-
   const matchSummary = () => {
     const { matches, truncated } = results();
     if (!query().trim()) return "";
@@ -268,93 +222,84 @@ function App() {
     return `${activeMatch() + 1} of ${matches.length}${truncated ? "+" : ""}`;
   };
 
+  keymap.bind({
+    "mod+=": () => viewer.stepZoom(1),
+    "mod+-": () => viewer.stepZoom(-1),
+    "mod+0": () => viewer.setZoom("width"),
+  });
+
   load(INITIAL_DOCUMENT);
 
   const toolbar = (
-    <View class="flex-row flex-wrap items-center gap-2 border-b border-zinc-800 bg-zinc-900 px-3 py-2">
-      <Button testID="toggle-toc" onPress={() => tocOpen.update((open) => !open)} class={tocOpen() ? activeButton : button}>
-        <Text>Contents</Text>
-      </Button>
-      <Text testID="document-title" class="line-clamp-1 min-w-0 flex-1 text-sm font-semibold text-zinc-100">
-        {doc()?.title ?? doc()?.uri.split("/").pop() ?? "No document"}
+    <View class="flex-row flex-wrap items-center gap-x-4 gap-y-2 border-b border-border bg-background px-3 py-2">
+      <View class="min-w-40 flex-1 flex-row items-center gap-2">
+        <IconButton testID="toggle-toc" label="Contents" icon={contents} selected={tocOpen()} onPress={() => tocOpen.update((open) => !open)} />
+        <Text testID="document-title" class="line-clamp-1 min-w-0 flex-1 text-sm font-semibold text-foreground">
+          {doc()?.title ?? doc()?.uri.split("/").pop() ?? "No document"}
+        </Text>
+      </View>
+      <Text testID="page-indicator" class="text-xs text-muted-foreground">
+        {`Page ${currentPage() + 1} of ${doc()?.page_count ?? 0}`}
       </Text>
-      <Button testID="page-prev" disabled={page() === 0} onPress={() => goTo(page() - 1)} class={button}>
-        <Text>Previous</Text>
-      </Button>
-      <Text testID="page-indicator" class="text-xs text-zinc-300">
-        {`Page ${page() + 1} of ${doc()?.page_count ?? 0}`}
-      </Text>
-      <Button testID="page-next" disabled={page() + 1 >= (doc()?.page_count ?? 0)} onPress={() => goTo(page() + 1)} class={button}>
-        <Text>Next</Text>
-      </Button>
-      <Each of={ZOOM_LEVELS}>
-        {(level) => (
-          <Button testID={`zoom-${level() * 100}`} selected={zoom() === level()} onPress={() => zoom.set(level())} class={zoom() === level() ? activeButton : button}>
-            <Text>{`${level() * 100}%`}</Text>
-          </Button>
-        )}
-      </Each>
-      <Button testID="mode-select" selected={mode() === "select"} onPress={() => mode.set("select")} class={mode() === "select" ? activeButton : button}>
-        <Text>Select text</Text>
-      </Button>
-      <Button testID="mode-crop" selected={mode() === "crop"} onPress={() => mode.set("crop")} class={mode() === "crop" ? activeButton : button}>
-        <Text>Crop region</Text>
-      </Button>
-      <Input
-        testID="search-input"
-        value={query()}
-        placeholder="Search document"
-        onChange={(e) => search(e.value)}
-        onSubmit={() => showMatch(activeMatch() + 1)}
-        class="w-48 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100"
-      />
-      <Text testID="search-summary" class="w-20 text-xs text-zinc-400">{matchSummary()}</Text>
+      <ZoomControls viewer={viewer} />
+      <View class="flex-row items-center gap-1.5">
+        <Button testID="mode-select" label="Select text" selected={mode() === "select"} onPress={() => mode.set("select")} />
+        <Button testID="mode-crop" label="Crop region" selected={mode() === "crop"} onPress={() => mode.set("crop")} />
+      </View>
+      <View class="flex-row items-center gap-2">
+        <TextField
+          testID="search-input"
+          accessibilityLabel="Search document"
+          value={query()}
+          placeholder="Search document"
+          onChange={(e) => search(e.value)}
+          onSubmit={() => showMatch(activeMatch() + 1)}
+          class="w-44"
+        />
+        <Text testID="search-summary" class="w-16 text-xs text-muted-foreground">{matchSummary()}</Text>
+      </View>
     </View>
   );
 
   const sidebar = (
-    <Scroll class="w-60 flex-none border-r border-zinc-800 bg-zinc-900/60" contentClass="gap-4 p-3">
+    <Scroll class="w-60 flex-none border-r border-border bg-background" contentClass="gap-4 p-3">
       <View class="gap-0.5">
         <Each of={tocRows()} key={(row) => row.path}>
           {(row) => (
             <View class="flex-row items-center gap-1" style={{ paddingLeft: row().depth * 14 }}>
-              <If when={row().node.children.length > 0} else={<View class="w-5" />}>
-                <Button
+              <If when={row().node.children.length > 0} else={<View class="w-7" />}>
+                <IconButton
                   testID={`toc-toggle-${row().path}`}
-                  accessibilityLabel={`Toggle ${row().node.title}`}
+                  label={`Toggle ${row().node.title}`}
+                  variant="ghost"
+                  icon={chevronRight}
+                  iconClass={collapsed().has(row().path) ? "" : "rotate-90"}
                   onPress={() => toggleSection(row().path)}
-                  class="w-5 items-center rounded text-xs text-zinc-400 hover:bg-zinc-800"
-                >
-                  <Text>{collapsed().has(row().path) ? "+" : "−"}</Text>
-                </Button>
+                />
               </If>
-              <Button
+              <RowButton
                 testID={`toc-${row().path}`}
                 disabled={row().node.page_index == null}
-                onPress={() => goTo(row().node.page_index ?? 0)}
-                class="min-w-0 flex-1 rounded px-1.5 py-1 hover:bg-zinc-800"
+                selected={row().node.page_index === currentPage()}
+                onPress={() => viewer.reveal(row().node.page_index ?? 0)}
               >
-                <Text class={row().node.page_index === page() ? "line-clamp-1 text-sm text-teal-300" : "line-clamp-1 text-sm text-zinc-300"}>
-                  {row().node.title}
-                </Text>
-              </Button>
+                <Text class="line-clamp-1 text-sm">{row().node.title}</Text>
+              </RowButton>
             </View>
           )}
         </Each>
       </View>
       <If when={results().matches.length > 0}>
         <View class="gap-1">
-          <Text class={label}>Search results</Text>
+          <SectionTitle>Search results</SectionTitle>
           <Each of={results().matches} key="index">
             {(match, index) => (
-              <Button
-                testID={`match-${index()}`}
-                onPress={() => showMatch(index())}
-                class={`gap-0.5 rounded-md px-2 py-1.5 hover:bg-zinc-800 ${index() === activeMatch() ? "bg-zinc-800" : ""}`}
-              >
-                <Text class="text-xs text-zinc-500">{`Page ${match().page_index + 1}`}</Text>
-                <Text class="line-clamp-3 text-xs text-zinc-300">{match().excerpt}</Text>
-              </Button>
+              <View class="flex-row">
+                <RowButton testID={`match-${index()}`} selected={index() === activeMatch()} onPress={() => showMatch(index())}>
+                  <Text class="text-xs text-muted-foreground">{`Page ${match().page_index + 1}`}</Text>
+                  <Text class="line-clamp-3 text-xs">{match().excerpt}</Text>
+                </RowButton>
+              </View>
             )}
           </Each>
         </View>
@@ -363,110 +308,68 @@ function App() {
   );
 
   const viewport = (
-    <Scroll
-      testID="viewport"
-      ref={(node: ScrollRef) => {
-        scroller = node;
-      }}
-      class="min-w-0 flex-1 bg-zinc-950"
-    >
-      <Scroll
-        testID="viewport-horizontal"
-        horizontal
-        contentClass="grow items-center"
-        contentStyle={{ padding: PAGE_MARGIN }}
-      >
-        <If when={doc()}>
-          {(current) => (
-            <View
-              testID="page-surface"
-              class="flex-none bg-white"
-              style={{ width: layout().width_pt * zoom(), height: layout().height_pt * zoom() }}
-            >
-              <PdfPage docId={current().doc_id} pageIndex={page()} zoom={zoom()} />
-              <Each of={pageHighlights()} key="index">
-                {(highlight) => (
-                  <View
-                    testID="search-highlight"
-                    class={highlight().active ? "bg-orange-400/50" : "bg-yellow-300/40"}
-                    style={box(highlight().rect)}
-                  />
-                )}
-              </Each>
-              <Each of={lineRects(selectedSpans())} key="index">
-                {(rect) => <View testID="selection-highlight" class="bg-sky-400/35" style={box(rect())} />}
-              </Each>
-              <If when={cropDraft()}>
-                {(rect) => (
-                  <View testID="crop-outline" class="border border-teal-500 bg-teal-400/15" style={box(rect())} />
-                )}
-              </If>
-              <View
-                testID="interaction-layer"
-                class="absolute inset-0"
-                style={{ cursor: cursor() }}
-                onTouchStart={(e) => beginDrag(toPage(e))}
-                onTouchMove={(e) => updateDrag(toPage(e))}
-                onTouchEnd={(e) => endDrag(toPage(e))}
-                onTouchCancel={cancelDrag}
-                onMouseMove={(e) => {
-                  const point = { x: e.position.x / zoom(), y: e.position.y / zoom() };
-                  hoveredLink.set(layout().links.find((link) => contains(link, point)) ?? null);
-                }}
-              />
-            </View>
-          )}
-        </If>
-      </Scroll>
-    </Scroll>
+    <ViewerViewport viewer={viewer}>
+      {(page) => (
+        <>
+          <PdfPage docId={doc()?.doc_id ?? ""} pageIndex={page()} zoom={viewer.zoom()} />
+          <PageLayer
+            page={page}
+            zoom={viewer.zoom()}
+            mode={mode()}
+            highlights={highlights().get(page()) ?? []}
+            selection={selected()?.page === page() ? (selected()?.rects ?? []) : []}
+            crop={cropDraft()?.page === page() ? (cropDraft()?.rect ?? null) : null}
+            layout={() => layoutOf(page())}
+            onSelect={(range) => selection.set(range && { page: page(), ...range })}
+            onCropChange={(rect) => cropDraft.set(rect && { page: page(), rect })}
+            onCrop={(area) => cropPage(page(), area)}
+            onLink={followLink}
+          />
+        </>
+      )}
+    </ViewerViewport>
   );
 
   const inspector = (
-    <Scroll class="w-72 flex-none border-l border-zinc-800 bg-zinc-900/60" contentClass="gap-5 p-3">
+    <Scroll class="w-72 flex-none border-l border-border bg-background" contentClass="gap-5 p-3">
       <View class="gap-2">
-        <Text class={label}>Selected text</Text>
+        <SectionTitle>Selected text</SectionTitle>
         <If
           when={citation()}
-          else={<Text class="text-xs text-zinc-500">Click a word or drag across the page in Select text mode.</Text>}
+          else={<Text class="text-xs text-muted-foreground">Click a word or drag across the page in Select text mode.</Text>}
         >
           {(resource) => (
             <View class="gap-2">
-              <Text testID="selected-text" class="select-text text-sm text-zinc-100">{resource().inline_text}</Text>
+              <Text testID="selected-text" class="select-text text-sm text-foreground">{resource().inline_text}</Text>
               <View class="flex-row gap-2">
-                <Button testID="copy-text" onPress={() => void copy(resource().inline_text, "Text copied")} class={button}>
-                  <Text>Copy text</Text>
-                </Button>
-                <Button testID="copy-citation" onPress={() => void copy(JSON.stringify(resource()), "Citation copied")} class={button}>
-                  <Text>Copy citation</Text>
-                </Button>
+                <Button testID="copy-text" label="Copy text" onPress={() => void copy(resource().inline_text, "Text copied")} />
+                <Button testID="copy-citation" label="Copy citation" onPress={() => void copy(JSON.stringify(resource()), "Citation copied")} />
               </View>
-              <Text testID="citation" class={codeBlock}>{formatCitation(resource())}</Text>
+              <Code testID="citation">{formatCitation(resource())}</Code>
             </View>
           )}
         </If>
-        <Text testID="copied" class="text-xs text-teal-300">{copied()}</Text>
+        <Text testID="copied" class="text-xs text-primary">{copied()}</Text>
       </View>
       <View class="gap-2">
-        <Text class={label}>Cropped region</Text>
+        <SectionTitle>Cropped region</SectionTitle>
         <If
           when={crop()}
-          else={<Text class="text-xs text-zinc-500">Choose Crop region, then drag a rectangle around a figure.</Text>}
+          else={<Text class="text-xs text-muted-foreground">Choose Crop region, then drag a rectangle around a figure.</Text>}
         >
           {(region) => (
             <View class="gap-2">
               <Image
                 testID="crop-preview"
                 src={region().data_uri}
-                class="w-full rounded-md bg-white object-contain"
+                class="w-full rounded-md bg-paper object-contain"
                 style={{ aspectRatio: region().width_px / region().height_px }}
               />
-              <Text testID="crop-size" class="text-xs text-zinc-400">
+              <Text testID="crop-size" class="text-xs text-muted-foreground">
                 {`${region().width_px} × ${region().height_px} px`}
               </Text>
-              <Text testID="crop-text" class={codeBlock}>
-                {region().extracted_text || "No text in this region"}
-              </Text>
-              <Text testID="crop-citation" class="select-text font-mono text-xs text-zinc-500">{region().citation}</Text>
+              <Code testID="crop-text">{region().extracted_text || "No text in this region"}</Code>
+              <Text testID="crop-citation" class="select-text font-mono text-xs text-muted-foreground">{region().citation}</Text>
             </View>
           )}
         </If>
@@ -475,10 +378,10 @@ function App() {
   );
 
   return (
-    <View class="flex-1 bg-zinc-950" onFileDrop={(e) => e.uris[0] && load(e.uris[0])}>
+    <View class="flex-1 bg-background" onFileDrop={(e) => e.uris[0] && load(e.uris[0])}>
       {toolbar}
       <If when={error()}>
-        <Text testID="error" class="bg-red-950 px-3 py-2 text-xs text-red-200">{error()}</Text>
+        <Text testID="error" class="bg-destructive/15 px-3 py-2 text-xs text-destructive">{error()}</Text>
       </If>
       <View class="min-h-0 flex-1 flex-row">
         <If when={tocOpen()}>{sidebar}</If>
@@ -489,4 +392,13 @@ function App() {
   );
 }
 
-mount(App);
+mount(() => (
+  <Window
+    id="main"
+    title="PDF Viewer"
+    defaultSize={{ width: 1400, height: 900 }}
+    minSize={{ width: 960, height: 600 }}
+  >
+    <App />
+  </Window>
+));

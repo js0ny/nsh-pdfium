@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::iter;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -79,6 +79,10 @@ struct OpenDocument {
     uri: String,
     text: LruCache<u32, Arc<PageText>>,
 }
+
+/// Kept outside the engine so that laying out pages never waits for a render to finish.
+static PAGE_SIZES: LazyLock<RwLock<HashMap<String, Vec<PageSize>>>> =
+    LazyLock::new(RwLock::default);
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct RenderKey {
@@ -162,6 +166,10 @@ pub fn open(path: &str) -> Result<DocumentInfo> {
             pages,
             outlines: outlines(&pdf),
         };
+        PAGE_SIZES
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(doc_id.clone(), info.pages.clone());
         engine.documents.insert(
             doc_id,
             OpenDocument {
@@ -177,6 +185,10 @@ pub fn open(path: &str) -> Result<DocumentInfo> {
 pub fn close(doc_id: &str) -> Result<()> {
     with_engine(|engine| {
         engine.renders.retain(|key| key.doc_id != doc_id);
+        PAGE_SIZES
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(doc_id);
         engine
             .documents
             .remove(doc_id)
@@ -221,9 +233,41 @@ pub fn search(doc_id: &str, query: &str, max_matches: u32) -> Result<SearchResul
     })
 }
 
-/// Renders a page at `scale` device pixels per point. Returns whether the result was cached.
+/// Size of a page in logical points, without touching PDFium.
+pub fn page_size(doc_id: &str, page_index: u32) -> Result<PageSize> {
+    let documents = PAGE_SIZES.read().unwrap_or_else(PoisonError::into_inner);
+    let pages = documents
+        .get(doc_id)
+        .ok_or_else(|| EngineError::UnknownDocument(doc_id.to_owned()))?;
+    pages
+        .get(page_index as usize)
+        .cloned()
+        .ok_or(EngineError::PageOutOfRange {
+            page_index,
+            page_count: pages.len() as u32,
+        })
+}
+
+/// The scale nearest to `scale` at which the longer side of a page is a whole number of device
+/// pixels. Zoom levels too close to differ on screen share it, and so share a bitmap.
+pub fn whole_pixel_scale(size: &PageSize, scale: f32) -> f32 {
+    let longest = size.width_pt.max(size.height_pt);
+    (longest * scale).round().max(1.0) / longest
+}
+
+/// The scale a page is rendered at when `scale` is asked for: its [`whole_pixel_scale`], within
+/// the largest bitmap allowed.
+pub fn raster_scale(size: &PageSize, scale: f32) -> f32 {
+    let limit = bitmap_scale_limit(size.width_pt, size.height_pt);
+    whole_pixel_scale(size, scale.min(limit))
+}
+
+/// Renders a page at about `scale` device pixels per point (see [`raster_scale`]). Returns whether
+/// the result was cached.
 pub fn render_page(doc_id: &str, page_index: u32, scale: f32) -> Result<(Arc<RenderedPage>, bool)> {
     check_scale(scale)?;
+    let size = page_size(doc_id, page_index)?;
+    let scale = raster_scale(&size, scale);
     with_engine(|engine| {
         let key = RenderKey {
             doc_id: doc_id.to_owned(),
@@ -234,21 +278,20 @@ pub fn render_page(doc_id: &str, page_index: u32, scale: f32) -> Result<(Arc<Ren
             return Ok((rendered, true));
         }
         let page = engine.document(doc_id)?.page(page_index)?;
-        let (width_pt, height_pt) = (page.width().value, page.height().value);
         let area = Rect {
             x: 0.0,
             y: 0.0,
-            width: width_pt,
-            height: height_pt,
+            width: size.width_pt,
+            height: size.height_pt,
         };
         let image = render_area(&page, &area, scale)?;
         let rendered = Arc::new(RenderedPage {
             data_uri: image.data_uri,
             width_px: image.width,
             height_px: image.height,
-            width_pt,
-            height_pt,
-            scale: image.scale,
+            width_pt: size.width_pt,
+            height_pt: size.height_pt,
+            scale,
         });
         drop(page);
         let weight = rendered.data_uri.len();
@@ -281,12 +324,13 @@ pub fn crop_region(doc_id: &str, page_index: u32, area: Rect, scale: f32) -> Res
             .ok_or(EngineError::InvalidArgument(
                 "region is empty or outside the page",
             ))?;
+        let scale = scale.min(bitmap_scale_limit(rect.width, rect.height));
         let image = render_area(&page, &rect, scale)?;
         Ok(CroppedRegion {
             data_uri: image.data_uri,
             width_px: image.width,
             height_px: image.height,
-            scale: image.scale,
+            scale,
             rect,
             extracted_text: text.text_in(&rect),
             citation: format!("{}#page={}", document.uri, page_index + 1),
@@ -480,11 +524,13 @@ struct RenderedImage {
     data_uri: String,
     width: u32,
     height: u32,
-    scale: f32,
+}
+
+fn bitmap_scale_limit(width_pt: f32, height_pt: f32) -> f32 {
+    (MAX_BITMAP_PIXELS / (width_pt * height_pt)).sqrt()
 }
 
 fn render_area(page: &PdfPage, area: &Rect, scale: f32) -> Result<RenderedImage> {
-    let scale = scale.min((MAX_BITMAP_PIXELS / (area.width * area.height)).sqrt());
     let left = (area.x * scale).floor() as i32;
     let top = (area.y * scale).floor() as i32;
     let width = ((area.width * scale).round() as i32).max(1);
@@ -511,7 +557,6 @@ fn render_area(page: &PdfPage, area: &Rect, scale: f32) -> Result<RenderedImage>
         data_uri: png_data_uri(&rgb, width, height)?,
         width,
         height,
-        scale,
     })
 }
 
